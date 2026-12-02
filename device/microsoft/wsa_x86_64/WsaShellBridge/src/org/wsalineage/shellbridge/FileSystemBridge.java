@@ -80,6 +80,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 public final class FileSystemBridge implements ApiChannel.Handler {
@@ -105,6 +106,13 @@ public final class FileSystemBridge implements ApiChannel.Handler {
      */
     private static final long VERIFY_TIMEOUT_MS = 110_000;
     private static final long VERIFY_MARGIN_MS = 10_000;
+    /**
+     * How often the quarantine copy is checked for progress. Writes into /mnt/shared_tmp go through
+     * virtiofs; when the host side of the device hangs, the write blocks in the kernel for good
+     * (12.11.2026: fuse_direct_io, then every stat of the mount). Without this check the log only shows
+     * the request line and the install fails 120 s later with no explanation.
+     */
+    private static final long COPY_PROGRESS_CHECK_MS = 30_000;
 
     /** The Windows user folder on the guest side — if folder sharing is enabled. */
     private static final File WINDOWS_USER_FOLDER =
@@ -598,15 +606,11 @@ public final class FileSystemBridge implements ApiChannel.Handler {
         List<File> copies = new ArrayList<>();
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         mVerifications.put(id, result);
+        long copyDeadline = deadline > 0
+                ? deadline - VERIFY_MARGIN_MS
+                : SystemClock.elapsedRealtime() + VERIFY_TIMEOUT_MS;
         try {
-            for (ParcelFileDescriptor apk : apks) {
-                File copy = createSharedTempFile(QUARANTINE);
-                copies.add(copy);
-                try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(apk);
-                     OutputStream out = Files.newOutputStream(copy.toPath())) {
-                    in.transferTo(out);
-                }
-            }
+            copyToQuarantine(id, apks, copies, copyDeadline);
             PackageVerificationRequest.Builder req = PackageVerificationRequest.newBuilder()
                     .setVerificationId(id)
                     .setPackageName(packageName != null ? packageName : "")
@@ -629,6 +633,11 @@ public final class FileSystemBridge implements ApiChannel.Handler {
         } catch (TimeoutException e) {
             Slog.e(TAG, "package verification " + id + ": no answer from host, rejecting");
             return false;
+        } catch (SharedTmpStuckException e) {
+            // The copy thread stays blocked in the kernel; deleting its file would block too.
+            Slog.e(TAG, "package verification " + id + ": shared_tmp not responding, rejecting: "
+                    + e.getMessage());
+            return false;
         } catch (IOException | ApiChannel.ApiException | InterruptedException
                 | ExecutionException | RuntimeException e) {
             Slog.e(TAG, "package verification " + id + " failed, rejecting: " + e);
@@ -636,6 +645,78 @@ public final class FileSystemBridge implements ApiChannel.Handler {
             return false;
         } finally {
             mVerifications.remove(id);
+        }
+    }
+
+    /** The quarantine copy did not finish by its deadline: the virtiofs share most likely hung. */
+    private static final class SharedTmpStuckException extends Exception {
+        SharedTmpStuckException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Copy every apk into a host-created quarantine file, adding the files to {@code copies} as they are
+     * created. Runs on a separate thread: a write into a hung virtiofs share never returns, and the
+     * caller must still answer the verifier. Logs when the copy makes no progress for
+     * COPY_PROGRESS_CHECK_MS, gives up at {@code copyDeadline} (elapsedRealtime).
+     */
+    private void copyToQuarantine(int id, List<ParcelFileDescriptor> apks, List<File> copies,
+            long copyDeadline) throws IOException, InterruptedException, SharedTmpStuckException {
+        AtomicLong copied = new AtomicLong();
+        String[] stage = {"creating quarantine file"};
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        Thread t = new Thread(() -> {
+            try {
+                for (int i = 0; i < apks.size(); i++) {
+                    stage[0] = "creating quarantine file for apk " + (i + 1) + "/" + apks.size();
+                    File copy = createSharedTempFile(QUARANTINE);
+                    synchronized (copies) {
+                        copies.add(copy);
+                    }
+                    stage[0] = "writing apk " + (i + 1) + "/" + apks.size() + " to " + copy.getName();
+                    try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(apks.get(i));
+                         OutputStream out = Files.newOutputStream(copy.toPath())) {
+                        byte[] buf = new byte[256 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            copied.addAndGet(n);
+                        }
+                    }
+                }
+                done.complete(null);
+            } catch (Throwable e) {
+                done.completeExceptionally(e);
+            }
+        }, TAG + ".quarantine-" + id);
+        t.setDaemon(true);
+        t.start();
+        long started = SystemClock.elapsedRealtime();
+        long lastBytes = -1;
+        while (true) {
+            long left = copyDeadline - SystemClock.elapsedRealtime();
+            if (left <= 0) {
+                throw new SharedTmpStuckException("copy into " + QUARANTINE + " not finished after "
+                        + (SystemClock.elapsedRealtime() - started) + " ms, " + copied.get()
+                        + " bytes written, stuck at: " + stage[0]);
+            }
+            try {
+                done.get(Math.min(left, COPY_PROGRESS_CHECK_MS), TimeUnit.MILLISECONDS);
+                return;
+            } catch (TimeoutException e) {
+                long bytes = copied.get();
+                if (bytes == lastBytes) {
+                    Slog.w(TAG, "package verification " + id + ": shared_tmp not responding? no progress for "
+                            + COPY_PROGRESS_CHECK_MS + " ms, " + bytes + " bytes written, at: " + stage[0]);
+                }
+                lastBytes = bytes;
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof IOException) throw (IOException) cause;
+                if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                throw new IOException(cause);
+            }
         }
     }
 
